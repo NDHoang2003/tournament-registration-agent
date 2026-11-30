@@ -58,36 +58,25 @@ class RegistrationEngine:
                         });
                         const text = await response.text();
                         let body = null;
-                        try {
-                            body = text ? JSON.parse(text) : null;
-                        } catch (_) {
-                            body = null;
-                        }
+                        try { body = text ? JSON.parse(text) : null; }
+                        catch (_) { body = null; }
                         return { status: response.status, body };
                     } finally {
                         clearTimeout(timer);
                     }
                 }""",
-                {
-                    "endpoint": self.endpoint,
-                    "eventId": int(event_id),
-                    "timeoutMs": self.timeout_ms,
-                },
+                {"endpoint": self.endpoint, "eventId": int(event_id), "timeoutMs": self.timeout_ms},
             )
         except Exception as exc:
-            note = f"{type(exc).__name__}: {str(exc)[:300]}"
-            print(f"[REGISTRATION] Request failed: {type(exc).__name__}")
             return RegistrationResult(
-                event_id=event_id,
-                registration_status="REQUEST_ERROR",
-                note=note,
+                event_id, "REQUEST_ERROR",
+                note=f"{type(exc).__name__}: {str(exc)[:300]}",
                 registered_at_utc=stamp,
             )
 
         if not isinstance(result, dict):
             return RegistrationResult(
-                event_id=event_id,
-                registration_status="INVALID_RESPONSE",
+                event_id, "INVALID_RESPONSE",
                 note="Browser returned an invalid response envelope",
                 registered_at_utc=stamp,
             )
@@ -98,8 +87,8 @@ class RegistrationEngine:
 
         if not isinstance(body, dict):
             return RegistrationResult(
-                event_id=event_id,
-                registration_status=("HTTP_ERROR" if http_status and http_status != 200 else "INVALID_RESPONSE"),
+                event_id,
+                "HTTP_ERROR" if http_status and http_status != 200 else "INVALID_RESPONSE",
                 http_status=http_status,
                 verified_by_detail=False,
                 note="Response body is not a JSON object",
@@ -115,20 +104,15 @@ class RegistrationEngine:
 
             if response_event_id == self._to_int(event_id) and response_uid == self.uid and active:
                 return RegistrationResult(
-                    event_id=event_id,
-                    registration_status="REGISTERED_RESPONSE_OK",
-                    http_status=http_status,
+                    event_id, "REGISTERED_RESPONSE_OK", http_status,
                     response_event_player_id=player_id,
                     response_uid=response_uid,
                     verified_by_detail=None,
                     note="POST returned an active eventPlayer matching event ID and UID",
                     registered_at_utc=stamp,
                 )
-
             return RegistrationResult(
-                event_id=event_id,
-                registration_status="RESPONSE_MISMATCH",
-                http_status=http_status,
+                event_id, "RESPONSE_MISMATCH", http_status,
                 response_event_player_id=player_id,
                 response_uid=response_uid,
                 verified_by_detail=False,
@@ -140,10 +124,10 @@ class RegistrationEngine:
         if not isinstance(message, str):
             message = "API returned a non-text error detail"
         return RegistrationResult(
-            event_id=event_id,
-            registration_status=("HTTP_ERROR" if http_status and http_status != 200 else "INVALID_RESPONSE"),
+            event_id,
+            "HTTP_ERROR" if http_status and http_status != 200 else "INVALID_RESPONSE",
             http_status=http_status,
             verified_by_detail=False,
-            note=f"{message[:500]}",
+            note=message[:500],
             registered_at_utc=stamp,
         )

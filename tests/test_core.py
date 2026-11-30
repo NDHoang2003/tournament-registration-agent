@@ -19,29 +19,31 @@ class FakePage:
 class TournamentScannerTests(unittest.IsolatedAsyncioTestCase):
     async def test_classifies_open_event(self):
         deadline = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
-        page = FakePage({
-            "status": 200,
-            "body": {
-                "event": {"id": 123, "name": "Test event", "status": 4, "registrationEndAt": deadline},
-                "eventPlayerInfos": [],
-            },
-        })
+        page = FakePage({"status": 200, "body": {"event": {"id": 123, "name": "Test event", "status": 4, "registrationEndAt": deadline}, "eventPlayerInfos": []}})
         result = await TournamentScanner(page, "/api/event/{event_id}", "uid-1").scan(123)
         self.assertEqual(result.status, "OPEN")
         self.assertIs(result.current_uid_registered, False)
 
     async def test_invalid_player_infos_never_classifies_open(self):
         deadline = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
-        page = FakePage({
-            "status": 200,
-            "body": {
-                "event": {"id": 123, "status": 4, "registrationEndAt": deadline},
-                "eventPlayerInfos": {"unexpected": "object"},
-            },
-        })
+        page = FakePage({"status": 200, "body": {"event": {"id": 123, "status": 4, "registrationEndAt": deadline}, "eventPlayerInfos": {"unexpected": "object"}}})
         result = await TournamentScanner(page, "/api/event/{event_id}", "uid-1").scan(123)
         self.assertEqual(result.status, "NO_DATA")
         self.assertIsNone(result.current_uid_registered)
+
+    async def test_missing_player_infos_never_classifies_open(self):
+        deadline = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        page = FakePage({"status": 200, "body": {"event": {"id": 123, "status": 4, "registrationEndAt": deadline}}})
+        result = await TournamentScanner(page, "/api/event/{event_id}", "uid-1").scan(123)
+        self.assertEqual(result.status, "NO_DATA")
+        self.assertIsNone(result.current_uid_registered)
+
+    async def test_auth_and_rate_limit_statuses_are_distinguished(self):
+        for code, expected in ((401, "AUTH_REQUIRED"), (403, "AUTH_REQUIRED"), (429, "RATE_LIMITED")):
+            page = FakePage({"status": code, "body": None})
+            result = await TournamentScanner(page, "/api/event/{event_id}", "uid-1").scan(123)
+            self.assertEqual(result.status, expected)
+            self.assertEqual(result.http_status, code)
 
     async def test_malformed_event_id_does_not_raise(self):
         page = FakePage({"status": 200, "body": {"event": {"id": "not-an-id"}}})
@@ -49,13 +51,7 @@ class TournamentScannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "NO_DATA")
 
     async def test_active_uid_is_registered(self):
-        page = FakePage({
-            "status": 200,
-            "body": {
-                "event": {"id": 123, "status": 4},
-                "eventPlayerInfos": [{"eventPlayer": {"uid": "uid-1", "isActive": True}}],
-            },
-        })
+        page = FakePage({"status": 200, "body": {"event": {"id": 123, "status": 4}, "eventPlayerInfos": [{"eventPlayer": {"uid": "uid-1", "isActive": True}}]}})
         result = await TournamentScanner(page, "/api/event/{event_id}", "uid-1").scan(123)
         self.assertEqual(result.status, "REGISTERED")
         self.assertIs(result.current_uid_registered, True)
@@ -63,19 +59,13 @@ class TournamentScannerTests(unittest.IsolatedAsyncioTestCase):
 
 class RegistrationEngineTests(unittest.IsolatedAsyncioTestCase):
     async def test_matching_active_player_is_success_candidate(self):
-        page = FakePage({
-            "status": 200,
-            "body": {"eventPlayer": {"id": 9, "eventId": 123, "uid": "uid-1", "isActive": True}},
-        })
+        page = FakePage({"status": 200, "body": {"eventPlayer": {"id": 9, "eventId": 123, "uid": "uid-1", "isActive": True}}})
         result = await RegistrationEngine(page, "/api/register", "uid-1").register(123)
         self.assertEqual(result.registration_status, "REGISTERED_RESPONSE_OK")
         self.assertIsNone(result.verified_by_detail)
 
     async def test_malformed_event_id_becomes_response_mismatch(self):
-        page = FakePage({
-            "status": 200,
-            "body": {"eventPlayer": {"id": 9, "eventId": "bad-id", "uid": "uid-1", "isActive": True}},
-        })
+        page = FakePage({"status": 200, "body": {"eventPlayer": {"id": 9, "eventId": "bad-id", "uid": "uid-1", "isActive": True}}})
         result = await RegistrationEngine(page, "/api/register", "uid-1").register(123)
         self.assertEqual(result.registration_status, "RESPONSE_MISMATCH")
 
