@@ -1,6 +1,6 @@
-
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from typing import Any
 
 
 @dataclass
@@ -16,246 +16,217 @@ class ScanResult:
     note: str | None = None
     scanned_at_utc: str | None = None
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 class TournamentScanner:
-    """
-    Read-only GET scanner.
-
-    Registration eligibility is currently based on:
-    - event.status == 4 (empirically observed allowed status)
-    - registration deadline has not passed
-    - current UID is not already registered
-    """
+    """Read-only GET scanner for tournament event details."""
 
     ALLOWED_EVENT_STATUS = 4
 
     def __init__(
         self,
-        page,
-        endpoint_template,
-        current_uid,
-        timeout_ms=15000
-    ):
+        page: Any,
+        endpoint_template: str,
+        current_uid: str,
+        timeout_ms: int = 15000,
+    ) -> None:
         self.page = page
         self.template = endpoint_template
         self.uid = str(current_uid)
         self.timeout_ms = timeout_ms
 
-    async def scan(self, event_id):
+    @staticmethod
+    def _to_int(value: Any) -> int | None:
+        if isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    async def scan(self, event_id: int) -> ScanResult:
         stamp = datetime.now(timezone.utc).isoformat()
 
-        # --------------------------------------------------
-        # 1. GET EVENT DETAIL
-        # --------------------------------------------------
         try:
             path = self.template.format(event_id=event_id)
-
             result = await self.page.evaluate(
                 """async ({path, timeoutMs}) => {
-                    const c = new AbortController();
-                    const t = setTimeout(
-                        () => c.abort(),
-                        timeoutMs
-                    );
-
+                    const controller = new AbortController();
+                    const timer = setTimeout(() => controller.abort(), timeoutMs);
                     try {
-                        const r = await fetch(path, {
+                        const response = await fetch(path, {
                             method: 'GET',
                             credentials: 'include',
-                            headers: {
-                                'Accept': 'application/json'
-                            },
-                            signal: c.signal
+                            headers: { 'Accept': 'application/json' },
+                            signal: controller.signal
                         });
-
-                        const tx = await r.text();
+                        const text = await response.text();
                         let body = null;
-
                         try {
-                            body = tx ? JSON.parse(tx) : null;
+                            body = text ? JSON.parse(text) : null;
                         } catch (_) {
-                            body = {rawText: tx.slice(0, 300)};
+                            body = null;
                         }
-
-                        return {
-                            status: r.status,
-                            body
-                        };
-
+                        return { status: response.status, body };
                     } finally {
-                        clearTimeout(t);
+                        clearTimeout(timer);
                     }
                 }""",
-                {
-                    "path": path,
-                    "timeoutMs": self.timeout_ms
-                }
+                {"path": path, "timeoutMs": self.timeout_ms},
             )
-
-        except Exception as e:
+        except Exception as exc:
             return ScanResult(
-                event_id,
-                "ERROR",
-                note=f"{type(e).__name__}: {e}",
-                scanned_at_utc=stamp
+                event_id=event_id,
+                status="ERROR",
+                note=f"{type(exc).__name__}: {str(exc)[:300]}",
+                scanned_at_utc=stamp,
             )
 
-        code = result.get("status")
-        body = result.get("body") or {}
+        if not isinstance(result, dict):
+            return ScanResult(
+                event_id=event_id,
+                status="NO_DATA",
+                note="Invalid browser fetch result",
+                scanned_at_utc=stamp,
+            )
+
+        http_status = self._to_int(result.get("status"))
+        body = result.get("body")
 
         if not isinstance(body, dict):
             return ScanResult(
-                event_id,
-                "NO_DATA",
-                code,
-                note="Invalid response body",
-                scanned_at_utc=stamp
+                event_id=event_id,
+                status="NO_DATA",
+                http_status=http_status,
+                note="Response body is not a JSON object",
+                scanned_at_utc=stamp,
             )
 
-        # --------------------------------------------------
-        # 2. HTTP RESPONSE VALIDATION
-        # --------------------------------------------------
-        if code == 404 or body.get("message") == "EventNotFound":
+        if http_status == 404 or body.get("message") == "EventNotFound":
             return ScanResult(
-                event_id,
-                "NOT_FOUND",
-                code,
+                event_id=event_id,
+                status="NOT_FOUND",
+                http_status=http_status,
                 note="EventNotFound",
-                scanned_at_utc=stamp
+                scanned_at_utc=stamp,
             )
 
-        if code != 200:
+        if http_status != 200:
             return ScanResult(
-                event_id,
-                "ERROR",
-                code,
+                event_id=event_id,
+                status="ERROR",
+                http_status=http_status,
                 note="Unexpected HTTP status",
-                scanned_at_utc=stamp
+                scanned_at_utc=stamp,
             )
 
         event = body.get("event")
-
-        if not isinstance(event, dict) or not event.get("id"):
+        if not isinstance(event, dict):
             return ScanResult(
-                event_id,
-                "NO_DATA",
-                code,
-                note="Missing event object",
-                scanned_at_utc=stamp
+                event_id=event_id,
+                status="NO_DATA",
+                http_status=http_status,
+                note="Missing or invalid event object",
+                scanned_at_utc=stamp,
             )
 
-        if int(event["id"]) != int(event_id):
+        response_event_id = self._to_int(event.get("id"))
+        requested_event_id = self._to_int(event_id)
+        if response_event_id is None or requested_event_id is None:
             return ScanResult(
-                event_id,
-                "ERROR",
-                code,
-                event_name=event.get("name"),
+                event_id=event_id,
+                status="NO_DATA",
+                http_status=http_status,
+                event_name=event.get("name") if isinstance(event.get("name"), str) else None,
+                note="Event ID is missing or invalid",
+                scanned_at_utc=stamp,
+            )
+
+        if response_event_id != requested_event_id:
+            return ScanResult(
+                event_id=event_id,
+                status="ERROR",
+                http_status=http_status,
+                event_name=event.get("name") if isinstance(event.get("name"), str) else None,
                 note="Response event ID mismatch",
-                scanned_at_utc=stamp
+                scanned_at_utc=stamp,
             )
 
-        # --------------------------------------------------
-        # 3. READ EVENT STATUS
-        # --------------------------------------------------
-        raw_event_status = event.get("status")
+        player_infos = body.get("eventPlayerInfos", [])
+        if player_infos is None:
+            player_infos = []
+        if not isinstance(player_infos, list):
+            return ScanResult(
+                event_id=event_id,
+                status="NO_DATA",
+                http_status=http_status,
+                event_name=event.get("name") if isinstance(event.get("name"), str) else None,
+                note="eventPlayerInfos is not a list; registration state is unknown",
+                scanned_at_utc=stamp,
+            )
 
-        try:
-            event_status = int(raw_event_status)
-        except (ValueError, TypeError):
-            event_status = None
-
-        # --------------------------------------------------
-        # 4. CHECK CURRENT UID REGISTRATION
-        # --------------------------------------------------
         active = False
         inactive = False
-
-        for item in body.get("eventPlayerInfos") or []:
+        for item in player_infos:
             if not isinstance(item, dict):
                 continue
-
-            ep = item.get("eventPlayer") or {}
-
-            if not isinstance(ep, dict):
+            player = item.get("eventPlayer")
+            if not isinstance(player, dict):
                 continue
-
-            if str(ep.get("uid", "")) == self.uid:
-                if ep.get("isActive") is True:
+            if str(player.get("uid", "")) == self.uid:
+                if player.get("isActive") is True:
                     active = True
                 else:
                     inactive = True
 
-        # --------------------------------------------------
-        # 5. CLASSIFY REGISTRATION STATUS
-        # --------------------------------------------------
+        raw_status = event.get("status")
+        event_status = self._to_int(raw_status)
+        deadline = event.get("registrationEndAt")
+        event_name = event.get("name") if isinstance(event.get("name"), str) else None
+        event_start = event.get("eventStartAt") if isinstance(event.get("eventStartAt"), str) else None
+        deadline_text = deadline if isinstance(deadline, str) else None
+
         if active:
             status = "REGISTERED"
             note = "Current UID has active eventPlayer record"
-
         elif inactive:
             status = "INACTIVE_RECORD"
-            note = (
-                "UID record is inactive; "
-                "manual review recommended"
-            )
-
-        # Event status must be eligible before checking deadline.
+            note = "UID record is inactive; manual review recommended"
         elif event_status != self.ALLOWED_EVENT_STATUS:
             status = "NOT_ALLOWED_STATUS"
             note = (
-                f"Event status {raw_event_status!r} "
-                f"is not the observed allowed status "
+                f"Event status {raw_status!r} is not the observed allowed status "
                 f"({self.ALLOWED_EVENT_STATUS})"
             )
-
-        # --------------------------------------------------
-        # 6. CHECK REGISTRATION DEADLINE
-        # --------------------------------------------------
+        elif not deadline_text:
+            status = "UNKNOWN_DEADLINE"
+            note = "registrationEndAt missing or invalid"
         else:
-            deadline = event.get("registrationEndAt")
-
-            if not deadline:
+            try:
+                deadline_dt = datetime.fromisoformat(deadline_text.replace("Z", "+00:00"))
+                if deadline_dt.tzinfo is None:
+                    deadline_dt = deadline_dt.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) <= deadline_dt:
+                    status = "OPEN"
+                    note = "Allowed event status and registration deadline has not passed"
+                else:
+                    status = "CLOSED"
+                    note = "Registration deadline has passed"
+            except (ValueError, TypeError, OverflowError):
                 status = "UNKNOWN_DEADLINE"
-                note = "registrationEndAt missing"
+                note = "Invalid registrationEndAt"
 
-            else:
-                try:
-                    dt = datetime.fromisoformat(
-                        deadline.replace("Z", "+00:00")
-                    )
-
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-
-                    if datetime.now(timezone.utc) <= dt:
-                        status = "OPEN"
-                        note = (
-                            "Allowed event status and registration "
-                            "deadline has not passed"
-                        )
-                    else:
-                        status = "CLOSED"
-                        note = "Registration deadline has passed"
-
-                except (ValueError, TypeError):
-                    status = "UNKNOWN_DEADLINE"
-                    note = "Invalid registrationEndAt"
-
-        # --------------------------------------------------
-        # 7. RETURN SCAN RESULT
-        # --------------------------------------------------
         return ScanResult(
             event_id=event_id,
             status=status,
-            http_status=code,
-            event_name=event.get("name"),
-            registration_end_at=event.get("registrationEndAt"),
-            event_start_at=event.get("eventStartAt"),
-            event_status_code=raw_event_status,
+            http_status=http_status,
+            event_name=event_name,
+            registration_end_at=deadline_text,
+            event_start_at=event_start,
+            event_status_code=raw_status if isinstance(raw_status, (int, str)) else None,
             current_uid_registered=active,
             note=note,
-            scanned_at_utc=stamp
+            scanned_at_utc=stamp,
         )

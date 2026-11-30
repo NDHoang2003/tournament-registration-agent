@@ -1,7 +1,6 @@
-
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-import json
+from typing import Any
 
 
 @dataclass
@@ -15,39 +14,37 @@ class RegistrationResult:
     note: str | None = None
     registered_at_utc: str | None = None
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 class RegistrationEngine:
-    """
-    Submits one explicit event registration at a time
-    via the logged-in browser session.
-    """
+    """Submits one explicitly authorized event registration at a time."""
 
-    def __init__(self, page, endpoint, current_uid, timeout_ms=15000):
+    def __init__(self, page: Any, endpoint: str, current_uid: str, timeout_ms: int = 15000) -> None:
         self.page = page
         self.endpoint = endpoint
         self.uid = str(current_uid)
         self.timeout_ms = timeout_ms
 
-    async def register(self, event_id):
-        stamp = datetime.now(timezone.utc).isoformat()
+    @staticmethod
+    def _to_int(value: Any) -> int | None:
+        if isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
 
-        print("\n" + "=" * 60)
-        print(f"[REGISTRATION] Event ID: {event_id}")
-        print(f"[REGISTRATION] Endpoint: {self.endpoint}")
-        print("=" * 60)
+    async def register(self, event_id: int) -> RegistrationResult:
+        stamp = datetime.now(timezone.utc).isoformat()
+        print(f"[REGISTRATION] Submitting event ID {event_id}")
 
         try:
             result = await self.page.evaluate(
                 """async ({endpoint, eventId, timeoutMs}) => {
                     const controller = new AbortController();
-                    const timer = setTimeout(
-                        () => controller.abort(),
-                        timeoutMs
-                    );
-
+                    const timer = setTimeout(() => controller.abort(), timeoutMs);
                     try {
                         const response = await fetch(endpoint, {
                             method: 'POST',
@@ -59,31 +56,14 @@ class RegistrationEngine:
                             body: JSON.stringify({ eventId }),
                             signal: controller.signal
                         });
-
                         const text = await response.text();
-
                         let body = null;
-
                         try {
                             body = text ? JSON.parse(text) : null;
                         } catch (_) {
-                            body = {
-                                rawText: text
-                            };
+                            body = null;
                         }
-
-                        return {
-                            status: response.status,
-                            statusText: response.statusText,
-                            ok: response.ok,
-                            responseUrl: response.url,
-                            contentType: response.headers.get(
-                                'content-type'
-                            ),
-                            rawBody: text,
-                            body: body
-                        };
-
+                        return { status: response.status, body };
                     } finally {
                         clearTimeout(timer);
                     }
@@ -91,145 +71,79 @@ class RegistrationEngine:
                 {
                     "endpoint": self.endpoint,
                     "eventId": int(event_id),
-                    "timeoutMs": self.timeout_ms
-                }
+                    "timeoutMs": self.timeout_ms,
+                },
             )
-
         except Exception as exc:
-            error_message = f"{type(exc).__name__}: {exc}"
-
-            print("[REGISTRATION REQUEST ERROR]")
-            print(error_message)
-            print("=" * 60)
-
+            note = f"{type(exc).__name__}: {str(exc)[:300]}"
+            print(f"[REGISTRATION] Request failed: {type(exc).__name__}")
             return RegistrationResult(
                 event_id=event_id,
                 registration_status="REQUEST_ERROR",
-                note=error_message,
-                registered_at_utc=stamp
+                note=note,
+                registered_at_utc=stamp,
             )
 
-        # --------------------------------------------------
-        # 1. EXTRACT HTTP RESPONSE
-        # --------------------------------------------------
-        http_status = result.get("status")
-        body = result.get("body")
-        raw_body = result.get("rawBody")
-
-        # --------------------------------------------------
-        # 2. PRINT DEBUG INFORMATION
-        # --------------------------------------------------
-        print("\n[REGISTRATION RESPONSE]")
-        print(f"Event ID: {event_id}")
-        print(f"HTTP Status: {http_status}")
-        print(f"Status Text: {result.get('statusText')}")
-        print(f"Response OK: {result.get('ok')}")
-        print(f"Response URL: {result.get('responseUrl')}")
-        print(f"Content-Type: {result.get('contentType')}")
-
-        print("\n[RAW RESPONSE BODY]")
-        print(raw_body if raw_body else "(empty response body)")
-
-        print("\n[PARSED RESPONSE BODY]")
-        try:
-            print(
-                json.dumps(
-                    body,
-                    ensure_ascii=False,
-                    indent=2
-                )
-            )
-        except (TypeError, ValueError):
-            print(str(body))
-
-        print("=" * 60 + "\n")
-
-        # --------------------------------------------------
-        # 3. VALIDATE RESPONSE BODY
-        # --------------------------------------------------
-        if not isinstance(body, dict):
+        if not isinstance(result, dict):
             return RegistrationResult(
                 event_id=event_id,
                 registration_status="INVALID_RESPONSE",
+                note="Browser returned an invalid response envelope",
+                registered_at_utc=stamp,
+            )
+
+        http_status = self._to_int(result.get("status"))
+        body = result.get("body")
+        print(f"[REGISTRATION] HTTP status: {http_status}")
+
+        if not isinstance(body, dict):
+            return RegistrationResult(
+                event_id=event_id,
+                registration_status=("HTTP_ERROR" if http_status and http_status != 200 else "INVALID_RESPONSE"),
                 http_status=http_status,
                 verified_by_detail=False,
-                note=f"Unexpected response body: {str(body)[:400]}",
-                registered_at_utc=stamp
+                note="Response body is not a JSON object",
+                registered_at_utc=stamp,
             )
 
         player = body.get("eventPlayer")
-
-        # --------------------------------------------------
-        # 4. SUCCESS RESPONSE
-        # --------------------------------------------------
         if http_status == 200 and isinstance(player, dict):
-
-            response_event_id = player.get("eventId")
+            response_event_id = self._to_int(player.get("eventId"))
             response_uid = str(player.get("uid", ""))
             active = player.get("isActive") is True
+            player_id = self._to_int(player.get("id"))
 
-            if (
-                int(response_event_id or -1) == int(event_id)
-                and response_uid == self.uid
-                and active
-            ):
+            if response_event_id == self._to_int(event_id) and response_uid == self.uid and active:
                 return RegistrationResult(
                     event_id=event_id,
                     registration_status="REGISTERED_RESPONSE_OK",
                     http_status=http_status,
-                    response_event_player_id=player.get("id"),
+                    response_event_player_id=player_id,
                     response_uid=response_uid,
                     verified_by_detail=None,
-                    note=(
-                        "POST returned an active eventPlayer "
-                        "matching event ID and UID"
-                    ),
-                    registered_at_utc=stamp
+                    note="POST returned an active eventPlayer matching event ID and UID",
+                    registered_at_utc=stamp,
                 )
 
             return RegistrationResult(
                 event_id=event_id,
                 registration_status="RESPONSE_MISMATCH",
                 http_status=http_status,
-                response_event_player_id=player.get("id"),
+                response_event_player_id=player_id,
                 response_uid=response_uid,
                 verified_by_detail=False,
-                note=(
-                    "HTTP 200 but eventPlayer did not match "
-                    "expected event ID, UID, and active state"
-                ),
-                registered_at_utc=stamp
+                note="HTTP 200 but eventPlayer did not match expected event ID, UID, and active state",
+                registered_at_utc=stamp,
             )
 
-        # --------------------------------------------------
-        # 5. ERROR RESPONSE
-        # --------------------------------------------------
-        message = body.get("message")
-        error = body.get("error")
-
-        status = (
-            "HTTP_ERROR"
-            if http_status and http_status != 200
-            else "INVALID_RESPONSE"
-        )
-
-        # Preserve the full response in the note for diagnosis.
-        response_summary = json.dumps(
-            body,
-            ensure_ascii=False
-        )
-
-        note = (
-            f"API response: {message or error or response_summary}"
-        )
-
+        message = body.get("message") or body.get("error") or "API returned an unsuccessful response"
+        if not isinstance(message, str):
+            message = "API returned a non-text error detail"
         return RegistrationResult(
             event_id=event_id,
-            registration_status=status,
+            registration_status=("HTTP_ERROR" if http_status and http_status != 200 else "INVALID_RESPONSE"),
             http_status=http_status,
-            response_event_player_id=None,
-            response_uid=None,
             verified_by_detail=False,
-            note=note[:2000],
-            registered_at_utc=stamp
+            note=f"{message[:500]}",
+            registered_at_utc=stamp,
         )
