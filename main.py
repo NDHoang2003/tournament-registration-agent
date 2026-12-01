@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import sys
 from dataclasses import replace
 
 from config import Settings
@@ -151,7 +152,7 @@ async def run() -> None:
         headless=args.headless,
     ) as browser:
 
-        if not args.headless:
+        if not args.headless and sys.stdin.isatty():
             await browser.ensure_login()
 
         scanner = TournamentScanner(

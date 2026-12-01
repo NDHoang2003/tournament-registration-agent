@@ -55,7 +55,6 @@ config = {
     "ProgramArguments": [
         python_path,
         "main.py",
-        "--headless",
     ],
     "WorkingDirectory": project_dir,
     "StartCalendarInterval": {
