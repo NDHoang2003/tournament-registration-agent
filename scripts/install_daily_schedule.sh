@@ -55,6 +55,8 @@ config = {
     "ProgramArguments": [
         python_path,
         "main.py",
+        "--register",
+        "--confirm",
     ],
     "WorkingDirectory": project_dir,
     "StartCalendarInterval": {
